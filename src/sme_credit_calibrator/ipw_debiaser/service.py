@@ -29,6 +29,17 @@ class _IndustryBucket:
     clipped_count: int = 0
 
 
+@dataclass
+class _AppObservation:
+    industry: str
+    clipped_propensity: float
+    ipw_weight: float
+    reject_share_weight: float
+    was_labeled: bool
+    defaulted: bool | None
+    is_writeoff: bool = False
+
+
 def _safe_logit(prob: float) -> float:
     p = min(max(prob, _PROB_CLIP_EPS), 1.0 - _PROB_CLIP_EPS)
     return math.log(p / (1.0 - p))
@@ -50,6 +61,7 @@ class IpwDebiaser:
         self._scorecard_version = scorecard_version
         self._scorecard_revision = scorecard_revision
         self._buckets: dict[str, _IndustryBucket] = {}
+        self._app_states: dict[str, _AppObservation] = {}
         self._portfolio_weight_sum: float = 0.0
         self._portfolio_weight_sq_sum: float = 0.0
         self._portfolio_weighted_defaults: float = 0.0
@@ -83,6 +95,7 @@ class IpwDebiaser:
         self._scorecard_revision = revision
         if reset_state:
             self._buckets.clear()
+            self._app_states.clear()
             self._portfolio_weight_sum = 0.0
             self._portfolio_weight_sq_sum = 0.0
             self._portfolio_weighted_defaults = 0.0
@@ -157,7 +170,86 @@ class IpwDebiaser:
             bucket.unlabeled_count += 1
             bucket.unlabeled_reject_mass += weighted.reject_share_weight
 
+        self._app_states[record.application_id] = _AppObservation(
+            industry=record.industry,
+            clipped_propensity=weighted.clipped_propensity,
+            ipw_weight=weighted.ipw_weight,
+            reject_share_weight=weighted.reject_share_weight,
+            was_labeled=weighted.is_labeled and weighted.observed_default is not None,
+            defaulted=record.defaulted,
+            is_writeoff=(aligned is not None and aligned.is_writeoff_anomaly),
+        )
         return weighted
+
+    def apply_restatement(
+        self,
+        application_id: str,
+        *,
+        defaulted: bool,
+        is_writeoff_restatement: bool = True,
+    ) -> WeightedObservation | None:
+        """Revise an already-observed application's outcome in industry stats.
+
+        The debiaser is normally append-only, but a charge-off correction must
+        move current industry calibration immediately even when the original
+        intake carried a different (or missing) label.  The previous
+        contribution is reversed exactly once per application revision.
+        Returns ``None`` when this debiaser never observed the application.
+        """
+        state = self._app_states.get(application_id)
+        if state is None:
+            return None
+        bucket = self._buckets.get(state.industry)
+        if bucket is None:
+            return None
+
+        # Reverse the previous contribution (labeled or unlabeled).
+        if state.was_labeled and state.defaulted is not None:
+            y_old = 1.0 if state.defaulted else 0.0
+            w = state.ipw_weight
+            bucket.labeled_count -= 1
+            if state.defaulted:
+                bucket.raw_default_count -= 1
+            bucket.weight_sum -= w
+            bucket.weight_sq_sum -= w * w
+            bucket.weighted_default_sum -= w * y_old
+            self._portfolio_labeled -= 1
+            self._portfolio_weight_sum -= w
+            self._portfolio_weight_sq_sum -= w * w
+            self._portfolio_weighted_defaults -= w * y_old
+        else:
+            bucket.unlabeled_count -= 1
+            bucket.unlabeled_reject_mass -= state.reject_share_weight
+
+        # Apply the corrected (write-off) label.
+        y_new = 1.0 if defaulted else 0.0
+        w = state.ipw_weight
+        bucket.labeled_count += 1
+        if defaulted:
+            bucket.raw_default_count += 1
+        bucket.weight_sum += w
+        bucket.weight_sq_sum += w * w
+        bucket.weighted_default_sum += w * y_new
+        self._portfolio_labeled += 1
+        self._portfolio_weight_sum += w
+        self._portfolio_weight_sq_sum += w * w
+        self._portfolio_weighted_defaults += w * y_new
+
+        state.was_labeled = True
+        state.defaulted = bool(defaulted)
+        state.is_writeoff = bool(is_writeoff_restatement)
+        return WeightedObservation(
+            application_id=application_id,
+            cohort_id="",
+            industry=state.industry,
+            raw_propensity=state.clipped_propensity,
+            clipped_propensity=state.clipped_propensity,
+            ipw_weight=w,
+            was_clipped=False,
+            is_labeled=True,
+            observed_default=bool(defaulted),
+            reject_share_weight=state.reject_share_weight,
+        )
 
     def observe_batch(self, records: Iterable[ApplicationRecord]) -> list[WeightedObservation]:
         return [self.observe(rec) for rec in records]

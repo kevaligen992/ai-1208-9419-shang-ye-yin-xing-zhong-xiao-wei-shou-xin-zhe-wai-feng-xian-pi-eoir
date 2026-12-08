@@ -444,6 +444,7 @@ class UnderwriteStore:
         if not application_ids:
             return 0
         now_ts = int(time.time())
+        unique_ids = list(dict.fromkeys(str(app_id) for app_id in application_ids))
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -453,29 +454,34 @@ class UnderwriteStore:
                 active_ver = str(ptr["active_version_id"]) if ptr else "unknown"
                 active_rev = int(ptr["global_revision"]) if ptr else 0
 
-                placeholders = ",".join("?" for _ in application_ids)
-                params = [
-                    DecisionStatus.QUARANTINED_RESTATEMENT.value,
-                    cohort_id,
-                    *application_ids,
-                ]
+                placeholders = ",".join("?" for _ in unique_ids)
+                # Only ACTIVE / stale decisions are transitioned; already
+                # quarantined rows are untouched so a retried correction batch
+                # has exactly-once quarantine effect.
                 cur = self._conn.execute(
                     f"""
                     UPDATE underwriting_decisions
                     SET status = ?
                     WHERE cohort_id = ? AND application_id IN ({placeholders})
+                      AND status != ?
                     """,
-                    params,
+                    [
+                        DecisionStatus.QUARANTINED_RESTATEMENT.value,
+                        cohort_id,
+                        *unique_ids,
+                        DecisionStatus.QUARANTINED_RESTATEMENT.value,
+                    ],
                 )
                 affected = cur.rowcount
-                self._conn.execute(
-                    """
-                    INSERT INTO audit_trail (
-                        event_type, scorecard_version, revision, affected_decisions, detail, created_ts
-                    ) VALUES ('CHARGEOFF_RESTATEMENT', ?, ?, ?, ?, ?)
-                    """,
-                    (active_ver, active_rev, affected, f"cohort={cohort_id}: {reason}", now_ts),
-                )
+                if affected > 0:
+                    self._conn.execute(
+                        """
+                        INSERT INTO audit_trail (
+                            event_type, scorecard_version, revision, affected_decisions, detail, created_ts
+                        ) VALUES ('CHARGEOFF_RESTATEMENT', ?, ?, ?, ?, ?)
+                        """,
+                        (active_ver, active_rev, affected, f"cohort={cohort_id}: {reason}", now_ts),
+                    )
                 self._conn.execute("COMMIT")
                 return affected
             except Exception:
@@ -565,6 +571,20 @@ class UnderwriteStore:
                     (cohort_id, DecisionStatus.ACTIVE.value, limit),
                 ).fetchall()
             return [self._row_to_decision(r) for r in rows]
+
+    def get_latest_decision_pd(self, application_id: str) -> float | None:
+        """Return the most recently persisted calibrated PD for an application."""
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT calibrated_pd FROM underwriting_decisions
+                WHERE application_id = ?
+                ORDER BY decided_ts DESC, rowid DESC
+                LIMIT 1
+                """,
+                (application_id,),
+            ).fetchone()
+        return None if row is None else float(row["calibrated_pd"])
 
     def list_audit_events(self, limit: int = 100) -> list[AuditEvent]:
         with self._lock:

@@ -43,6 +43,10 @@ from sme_credit_calibrator.underwrite_db import (
     ScorecardVersion,
     UnderwriteStore,
 )
+from sme_credit_calibrator.replay import (
+    BatchInterruptedError,
+    RestatementService,
+)
 
 
 def default_data_dir() -> Path:
@@ -158,6 +162,16 @@ class CreditCalibrationEngine:
         self.gate = CreditGateArbiter()
         self._propagate_version(active_sc, reset_recent_drift=False)
 
+        # Durable correction lifecycle + arbitrated per-period credit replay.
+        self.corrections = RestatementService(
+            self._data_dir / "corrections.db",
+            collector=self.collector,
+            store=self.store,
+            debiaser=self.debiaser,
+            scorecard_provider=self.store.get_active_scorecard,
+            decision_pd_provider=self.store.get_latest_decision_pd,
+        )
+
     def _propagate_version(
         self,
         scorecard: ScorecardVersion,
@@ -249,30 +263,120 @@ class CreditCalibrationEngine:
         restatements: Sequence[PerformanceRestatement],
         *,
         reason: str = "chargeoff_restatement",
+        batch_id: str | None = None,
+        interrupt_after: int | None = None,
     ) -> dict[str, Any]:
+        """Apply a write-off restatement batch.
+
+        The batch is durable and idempotent: retrying the same ``batch_id``
+        after an interruption (or after success) applies each correction at
+        most once.  Corrections update the collector record when it is still in
+        the bounded buffer, quarantine affected persisted decisions, and always
+        revise the current-period industry calibration and cohort default rate
+        via the durable correction board - even when the application has been
+        evicted from the intake buffer.  Late corrections targeting sealed
+        periods never mutate the frozen backtests.
+        """
         with self._lock:
-            updated_ids: list[str] = []
-            rejected: list[dict[str, str]] = []
-            for item in restatements:
-                res = self.collector.apply_performance_restatement(item)
-                if res.accepted and res.record is not None:
-                    updated_ids.append(res.record.application_id)
-                else:
-                    rejected.append(
-                        {
-                            "application_id": item.application_id,
-                            "error": res.error_code.value if res.error_code else "UNKNOWN",
-                        }
-                    )
-            quarantined = self.store.quarantine_restated_decisions(
-                cohort_id, updated_ids, reason=reason
+            result = self.corrections.apply_batch(
+                list(restatements),
+                cohort_id=cohort_id,
+                batch_id=batch_id,
+                reason=reason,
+                interrupt_after=interrupt_after,
             )
-            return {
-                "cohort_id": cohort_id,
-                "restated_count": len(updated_ids),
-                "quarantined_decisions": quarantined,
-                "rejected": rejected,
-            }
+        return result.legacy_restatement_dict()
+
+    def apply_correction_batch(
+        self,
+        items: Sequence[Any],
+        *,
+        cohort_id: str = "",
+        batch_id: str | None = None,
+        reason: str = "chargeoff_restatement",
+        interrupt_after: int | None = None,
+    ) -> dict[str, Any]:
+        """Apply a correction batch from mappings / ``CorrectionItem`` objects."""
+        with self._lock:
+            result = self.corrections.apply_batch(
+                items,
+                cohort_id=cohort_id,
+                batch_id=batch_id,
+                reason=reason,
+                interrupt_after=interrupt_after,
+            )
+        return result.to_dict()
+
+    def seal_replay_period(
+        self,
+        cohort_id: str,
+        period_id: str,
+        cutoff_ts: int | None = None,
+        *,
+        applications: Sequence[Mapping[str, Any] | ApplicationRecord] | None = None,
+        basis_generation: int | None = None,
+        period_key: str = "fold_id",
+        period_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Seal one period's out-of-fold calibration as an immutable backtest."""
+        with self._lock:
+            return self.corrections.seal_period(
+                cohort_id,
+                period_id,
+                cutoff_ts,
+                applications=list(applications) if applications is not None else None,
+                basis_generation=basis_generation,
+                period_key=period_key,
+                period_seconds=period_seconds,
+            )
+
+    def run_credit_replay(
+        self,
+        cohort_id: str,
+        applications: Sequence[Mapping[str, Any] | ApplicationRecord] | None = None,
+        *,
+        cutoffs: Mapping[str, int] | None = None,
+        period_key: str = "fold_id",
+        period_seconds: int | None = None,
+        basis_generation: int | None = None,
+        run_id: str | None = None,
+        on_period: Any | None = None,
+        withdraw_on_basis_advanced: bool = False,
+    ) -> dict[str, Any]:
+        """Replay the credit pipeline and reconcile per-period OOF calibration.
+
+        Every returned period shares one pinned correction basis; the arbiter
+        decision in ``arbitration`` states whether the in-flight result is
+        deliverable (and under which basis).
+        """
+        report = self.corrections.run_replay(
+            cohort_id,
+            list(applications) if applications is not None else None,
+            cutoffs=cutoffs,
+            period_key=period_key,
+            period_seconds=period_seconds,
+            basis_generation=basis_generation,
+            run_id=run_id,
+            on_period=on_period,
+            withdraw_on_basis_advanced=withdraw_on_basis_advanced,
+        )
+        return report.to_dict()
+
+    def replay_credit(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        """Alias for :meth:`run_credit_replay`."""
+        return self.run_credit_replay(*args, **kwargs)
+
+    def current_cohort_default_rate(self, cohort_id: str) -> float | None:
+        return self.corrections.cohort_default_rate(cohort_id)
+
+    def current_industry_calibration(self, industry: str) -> dict[str, Any] | None:
+        return self.corrections.industry_calibration(industry)
+
+    def correction_calibration_snapshot(self) -> dict[str, Any]:
+        return self.corrections.board_snapshot()
+
+    def sealed_periods(self, cohort_id: str) -> list[dict[str, Any]]:
+        return self.corrections.sealed_periods(cohort_id)
 
     def evaluate_application(
         self,
@@ -293,6 +397,9 @@ class CreditCalibrationEngine:
                 }
 
             record = intake.record
+            # Durable application fact: write-off corrections must resolve the
+            # industry/cohort even after this record leaves the bounded buffer.
+            self.corrections.remember_application(record)
             aligned = self.aligner.align(record, update_stats=True)
             self.debiaser.observe(record, aligned=aligned)
             calibrated = self.calibrator.calibrate(
@@ -308,6 +415,7 @@ class CreditCalibrationEngine:
             drift_report = self.psi_monitor.evaluate(record.cohort_id)
             decision = self.gate.evaluate(record, calibrated, drift_report)
             persisted, created = self.store.save_decision_idempotent(decision)
+            self.corrections.bind_decision_pd(record.application_id, persisted.calibrated_pd)
             return {
                 "accepted": True,
                 "created": created,
@@ -379,10 +487,13 @@ class CreditCalibrationEngine:
                 "scored_count": metrics.scored_count,
                 "brier_score": round(metrics.brier_score, 6),
                 "ece": round(metrics.ece, 6),
+                "correction_generation": self.corrections.generation,
+                "correction_facts": self.corrections.board.fact_count,
             }
 
     def close(self) -> None:
         with self._lock:
+            self.corrections.close()
             self.store.close()
 
 
@@ -655,3 +766,14 @@ def run_fuzz(seed: int = 202611, trials: int = 60) -> dict[str, Any]:
         "optimistic_lock_conflict_caught": conflict_caught,
         "quarantine_error_codes": quarantine_codes,
     }
+
+
+def __getattr__(name: str):
+    # Lazy re-export keeps the fault scenario module (which imports the engine)
+    # out of the engine's import cycle while supporting
+    # ``from sme_credit_calibrator.engine import run_fault_replay``.
+    if name == "run_fault_replay":
+        from sme_credit_calibrator.replay.fault import run_fault_replay
+
+        return run_fault_replay
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
