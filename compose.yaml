@@ -1,0 +1,21 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18318:8000"
+    environment:
+      APP_DATA_DIR: /tmp/sme_credit_calibrator_data
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request, sys; r = urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3); sys.exit(0 if r.status == 200 else 1)"
+        ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 3s

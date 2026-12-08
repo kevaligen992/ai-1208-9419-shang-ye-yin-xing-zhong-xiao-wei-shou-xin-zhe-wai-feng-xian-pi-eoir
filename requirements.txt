@@ -1,0 +1,2 @@
+# Python 3.11 standard library only.
+# No third-party runtime or test dependencies are required.

@@ -1,0 +1,35 @@
+{
+  "service_name": "sme_credit_calibrator",
+  "default_scorecard": {
+    "version_id": "sc_2026_q4_v1",
+    "revision": 1,
+    "calibration_slope": 0.92,
+    "calibration_intercept": -0.35,
+    "approve_pd_cutoff": 0.045,
+    "manual_review_pd_cutoff": 0.11,
+    "thin_file_pd_cutoff": 0.058,
+    "drift_warn_psi": 0.12,
+    "drift_hold_psi": 0.25,
+    "ood_z_threshold": 4.2,
+    "propensity_floor": 0.08,
+    "propensity_ceiling": 0.98,
+    "industry_prior_weight": 12.0,
+    "fx_to_cny_yuan": {
+      "CNY_YUAN": 1.0,
+      "CNY_WAN": 10000.0,
+      "CNY_MILLION": 1000000.0,
+      "USD_K": 7200.0,
+      "HKD_WAN": 9200.0
+    }
+  },
+  "collector": {
+    "max_buffer_size": 4096,
+    "watermark_lag_seconds": 86400
+  },
+  "cohort_psi": {
+    "num_bins": 10,
+    "window_size": 500,
+    "min_baseline_samples": 20,
+    "smoothing_alpha": 0.5
+  }
+}
